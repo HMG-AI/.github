@@ -92,6 +92,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ inputs.head_sha }}
           HEAD_REF: ${{ inputs.head_ref }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_REPOSITORY: ${{ github.event.pull_request.base.repo.full_name }}
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -Eeuo pipefail
           if ! git -C candidate cat-file -e "${BASE_SHA}^{commit}" || \
@@ -144,13 +147,103 @@ jobs:
             echo "::error::A merge group may contain exactly one governed HMG promotion commit"
             exit 2
           fi
+          # Reserve this one record even on an ordinary branch without HMG trailers.
+          is_cli_rc=false
+          if [[ "${HEAD_REF}" == release/hmg-public/v1.8.2-rc.3 ]]; then
+            if [[ "${EVENT_NAME}" != pull_request || "${PR_BASE_REF}" != main || \
+                  "${PR_BASE_REPOSITORY}" != HMG-AI/HMG-public || \
+                  "${PR_HEAD_REPOSITORY}" != HMG-AI/HMG-public || \
+                  "${promotion_commit}" != "${HEAD_SHA}" || "${hmg_commit_count}" -ne 1 ]]; then
+              echo "::error::CLI preview requires a same-repository promotion PR to main"
+              exit 2
+            fi
+            is_cli_rc=true
+          elif ! git -C candidate diff --quiet "${BASE_SHA}" "${HEAD_SHA}" -- release-provenance/v1.8.2-rc.3.json; then
+            echo "::error::The CLI preview record can only be added by its exact promotion PR"
+            exit 2
+          fi
+          echo "is_cli_rc=${is_cli_rc}" >> "${GITHUB_OUTPUT}"
           echo "is_promotion=${is_promotion}" >> "${GITHUB_OUTPUT}"
           if [[ "${is_promotion}" == "true" ]]; then
             echo "commit_sha=${promotion_commit}" >> "${GITHUB_OUTPUT}"
           fi
 
+      - name: Verify the signed fresh CLI preview using the trusted public base
+        if: steps.promotion.outputs.is_cli_rc == 'true'
+        shell: bash
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -Eeuo pipefail
+          # No checkout code, workflow credentials or Python search path from the candidate.
+          env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -B - "$PWD/candidate" "$BASE_SHA" "$HEAD_SHA" <<'PY'
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          repository, base, head = sys.argv[1:]
+          tag = "v1.8.2-rc.3"
+          key = "ed25519-spki-sha256-10a79fee35f78fbe9542c7a9b639e564dd6c99c7068c7fb3b230084dca670fe2"
+          record = f"release-provenance/{tag}.json"
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def git(*args, data=None):
+              return subprocess.check_output(["git", "-C", repository, *args], input=data)
+
+          def regular_blob(commit, path):
+              entry = git("ls-tree", commit, "--", path)
+              require(entry.startswith(b"100644 blob "), "Expected regular non-executable blob")
+              return git("cat-file", "blob", f"{commit}:{path}")
+
+          with tempfile.TemporaryDirectory() as directory:
+              os.chdir(directory)
+              require(git("show", "-s", "--format=%P", head).decode().strip() == base,
+                      "Expected one non-merge commit directly on the event base")
+              require(git("diff", "--no-renames", "--name-status", "-z", base, head) ==
+                      b"A\0" + record.encode() + b"\0", "Only the new preview record may be added")
+              raw = regular_blob(head, record)
+              for path in (".github/scripts/cli_rc_contract.py", f".github/provenance-keys/{key}.pem"):
+                  Path(path).parent.mkdir(parents=True, exist_ok=True)
+                  Path(path).write_bytes(regular_blob(base, path))
+              sys.path.insert(0, str(Path(".github/scripts").resolve()))
+              import cli_rc_contract as rc
+
+              trailers = git("interpret-trailers", "--parse",
+                             data=git("show", "-s", "--format=%B", head)).decode().splitlines()
+              author = git("show", "-s", "--format=%an <%ae>", head).decode().strip()
+              hmg = [line for line in trailers if line.startswith("HMG-")]
+              require(len(trailers) == 9 and len(hmg) == 8 and f"Signed-off-by: {author}" in trailers,
+                      "Expected eight HMG trailers and the commit author's DCO")
+              proof = rc.parse(raw)
+              require(raw == rc.canonical(proof) and proof["verification_profile"] == "cli-fresh-v1"
+                      and proof["install_mode"] == "fresh-only" and proof["tag"] == tag
+                      and proof["key_id"] == key and proof["prerelease"] is True and proof["make_latest"] is False
+                      and proof["source_sha"] == "b351b136be4cf7f11f2d0c6a95f70e663f83e2d9"
+                      and len(proof["assets"]) == 12
+                      and set(rc.PACKAGES) == {"x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc",
+                                              "aarch64-apple-darwin"}, "Incorrect CLI preview contract")
+              tree = "sha1:" + git("rev-parse", head + "^{tree}").decode().strip()
+              rc.verify_promotion(proof, tree, hmg)
+          PY
+
+      - name: Require an unused CLI preview tag
+        if: steps.promotion.outputs.is_cli_rc == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          gh api repos/HMG-AI/HMG-public/git/matching-refs/tags/v1.8.2-rc.3 \
+            | /usr/bin/python3 -I -B -c 'import json, sys; sys.exit(0 if json.load(sys.stdin) == [] else 1)'
+
       - name: Protect target-owned governance during governed promotion
-        if: steps.promotion.outputs.is_promotion == 'true'
+        if: steps.promotion.outputs.is_promotion == 'true' && steps.promotion.outputs.is_cli_rc == 'false'
         shell: bash
         env:
           BASE_SHA: ${{ inputs.base_sha }}
@@ -204,7 +297,7 @@ jobs:
           fi
 
       - name: Verify signed promotion provenance and final-tag absence
-        if: steps.promotion.outputs.is_promotion == 'true'
+        if: steps.promotion.outputs.is_promotion == 'true' && steps.promotion.outputs.is_cli_rc == 'false'
         shell: bash
         env:
           BASE_SHA: ${{ inputs.base_sha }}
